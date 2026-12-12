@@ -9,6 +9,8 @@ except RuntimeError:
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity, get_jwt
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
 import os
 import json
 from datetime import timedelta, datetime
@@ -18,31 +20,60 @@ import pyotp
 import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
-import random
 import secrets
 import uuid
 import csv
 from dotenv import load_dotenv
 from bson.objectid import ObjectId
-from urllib.parse import quote_plus
 from fraud_detection import initialize_fraud_detector, get_fraud_detector
 from behavior_tracker import initialize_behavior_tracker, get_behavior_tracker
 from random_forest_fraud import initialize_rf_service, get_rf_service
+from validation import error_response, parse_json_body, validate_object_id
 
 load_dotenv()
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+IS_PRODUCTION = os.environ.get('FLASK_ENV', '').lower() == 'production'
+OTP_MAX_ATTEMPTS = max(1, int(os.environ.get('OTP_MAX_ATTEMPTS', '5')))
 
 app = Flask(__name__)
 FRONTEND_ORIGIN = os.environ.get('FRONTEND_ORIGIN', 'http://localhost:3000')
 CORS(app, supports_credentials=True, resources={r"/*": {"origins": FRONTEND_ORIGIN}})
-app.secret_key = os.environ.get('SECRET_KEY', 'super-secret-key-for-development')
 
-app.config['JWT_SECRET_KEY'] = os.environ.get('JWT_SECRET_KEY', 'super-secret-key-for-development')
+secret_key = os.environ.get('SECRET_KEY')
+jwt_secret_key = os.environ.get('JWT_SECRET_KEY')
+if IS_PRODUCTION and (not secret_key or not jwt_secret_key):
+    raise RuntimeError("SECRET_KEY and JWT_SECRET_KEY must be set when FLASK_ENV=production")
+if not secret_key:
+    secret_key = secrets.token_hex(32)
+    print("[Config] SECRET_KEY not set; using ephemeral development key")
+if not jwt_secret_key:
+    jwt_secret_key = secrets.token_hex(32)
+    print("[Config] JWT_SECRET_KEY not set; using ephemeral development key")
+
+app.secret_key = secret_key
+app.config['JWT_SECRET_KEY'] = jwt_secret_key
 app.config['JWT_ACCESS_TOKEN_EXPIRES'] = timedelta(hours=2)  # Extended to 2 hours to allow time for identity verification
 app.config['JWT_TOKEN_LOCATION'] = ["headers", "cookies"]
-app.config['JWT_COOKIE_SECURE'] = False
+app.config['JWT_COOKIE_SECURE'] = IS_PRODUCTION
 app.config['JWT_COOKIE_CSRF_PROTECT'] = False
 app.config['JWT_COOKIE_SAMESITE'] = 'Lax'
 jwt = JWTManager(app)
+
+limiter = Limiter(
+    get_remote_address,
+    app=app,
+    default_limits=[],
+    storage_uri=os.environ.get('RATELIMIT_STORAGE_URI', 'memory://'),
+)
+
+@app.errorhandler(429)
+def handle_rate_limit(_e):
+    return error_response(
+        "Too many requests. Please wait before trying again.",
+        "rate_limit_exceeded",
+        429,
+    )
 
 # JWT error handlers
 @jwt.expired_token_loader
@@ -77,27 +108,33 @@ app.config['MAIL_PASSWORD'] = os.environ.get('MAIL_PASSWORD', 'xxxx xxxx xxxx xx
 app.config['MAIL_DEFAULT_SENDER'] = os.environ.get('MAIL_DEFAULT_SENDER', 'election-system@example.com')
 
 # MongoDB
-username = 'admin'
-password = 'admin@123'
-escaped_password = quote_plus(password)
-MONGODB_URI = f'mongodb://{username}:{escaped_password}@localhost:27017/election_db?authSource=admin'
+MONGODB_URI = os.environ.get('MONGODB_URI')
+if not MONGODB_URI:
+    if IS_PRODUCTION:
+        raise RuntimeError("MONGODB_URI must be set when FLASK_ENV=production")
+    MONGODB_URI = 'mongodb://localhost:27017/'
 MONGODB_DB_NAME = os.environ.get('MONGODB_DB_NAME', 'election_db')
 
-try:
-    mongo_client = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=2000, connectTimeoutMS=2000)
-    mongo_client.admin.command('ping')
-    db = mongo_client[MONGODB_DB_NAME]
-    print(f"✓ MongoDB connected: {MONGODB_DB_NAME}")
-    mongodb_available = True
-except KeyboardInterrupt:
-    raise
-except Exception as e:
-    print(f"✗ MongoDB connection failed: {str(e)[:100]}")
-    print("⚠ Running without MongoDB - enhanced logging disabled")
-    print("  To enable MongoDB, install it or check MONGODB_LOCAL_SETUP.md")
+if os.environ.get('SKIP_MONGO_CONNECT', '').lower() in ('1', 'true', 'yes'):
     db = None
     mongodb_available = False
     mongo_client = None
+else:
+    try:
+        mongo_client = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=2000, connectTimeoutMS=2000)
+        mongo_client.admin.command('ping')
+        db = mongo_client[MONGODB_DB_NAME]
+        print(f"✓ MongoDB connected: {MONGODB_DB_NAME}")
+        mongodb_available = True
+    except KeyboardInterrupt:
+        raise
+    except Exception as e:
+        print(f"✗ MongoDB connection failed: {type(e).__name__}")
+        print("⚠ Running without MongoDB - enhanced logging disabled")
+        print("  To enable MongoDB, install it or check MONGODB_LOCAL_SETUP.md")
+        db = None
+        mongodb_available = False
+        mongo_client = None
 
 if mongodb_available:
     users_collection = db['users']
@@ -117,29 +154,21 @@ if mongodb_available:
 else:
     # Initialize with None - will disable behavior tracking
     initialize_behavior_tracker(None)
-initialize_rf_service(os.environ.get('RF_MODELS_DIR', os.path.join(os.getcwd(), 'backend', 'models', 'rf')))
+initialize_rf_service(os.environ.get('RF_MODELS_DIR', os.path.join(BASE_DIR, 'models', 'rf')))
 
 # Helpers
 def generate_4digit_otp():
     # Use secrets for cryptographically secure random numbers
-    otp = str(secrets.randbelow(9000) + 1000)  # Generates 1000-9999
-    print(f"[OTP Gen] Generated OTP: {otp}")
-    return otp
+    return str(secrets.randbelow(9000) + 1000)  # Generates 1000-9999
 
 def send_email_otp(email, otp):
     try:
         if not email or '@' not in email:
             return False
-        
-        print(f"[Email Send] Sending OTP '{otp}' to {email}")
-        
+
         if app.config['MAIL_USERNAME'] in ['your@gmail.com', 'your-email@gmail.com'] or \
            app.config['MAIL_PASSWORD'] in ['xxxx xxxx xxxx xxxx', 'your-app-password']:
-            print(f"\n{'='*70}")
-            print(f"OTP EMAIL WOULD BE SENT TO: {email}")
-            print(f"OTP CODE: {otp}")
-            print(f"Expiration: 10 minutes")
-            print(f"{'='*70}\n")
+            print("[Email Send] SMTP credentials not configured; skipping live email dispatch")
             return True
         
         msg = MIMEMultipart('alternative')
@@ -170,10 +199,10 @@ def send_email_otp(email, otp):
             server.login(app.config['MAIL_USERNAME'], app.config['MAIL_PASSWORD'])
             server.send_message(msg)
         
-        print(f"OTP email sent to {email}")
+        print("[Email Send] OTP email dispatched")
         return True
     except Exception as e:
-        print(f"Email error: {e}")
+        print(f"Email error: {type(e).__name__}")
         return False
 
 def create_login_otp(user_id, contact_method, contact_value):
@@ -204,69 +233,83 @@ def create_login_otp(user_id, contact_method, contact_value):
             'attempts': 0
         }
         
-        result = login_otp_collection.insert_one(otp_record)
-        print(f"[OTP Create] Saved OTP {otp_code} for user {user_id} in DB (id: {result.inserted_id})")
+        login_otp_collection.insert_one(otp_record)
         return otp_code, True
     except Exception as e:
-        print(f"OTP creation error: {e}")
+        print(f"OTP creation error: {type(e).__name__}")
         return None, False
 
 def verify_login_otp(user_id, otp_code):
     try:
-        print(f"[OTP Verify] user_id={user_id}, otp_code={otp_code}")
         now = datetime.utcnow()
         provided_code = str(otp_code).strip()
+
+        latest = login_otp_collection.find_one({
+            'user_id': user_id,
+            'verified': False,
+        }, sort=[('created_at', -1)])
+
+        if latest and latest.get('attempts', 0) >= OTP_MAX_ATTEMPTS:
+            if not latest.get('invalid'):
+                login_otp_collection.update_one(
+                    {'_id': latest['_id']},
+                    {'$set': {'invalid': True}}
+                )
+            return False, "Too many failed OTP attempts. Please request a new code."
+
+        if latest and latest.get('invalid'):
+            latest = None
 
         # Try to match by user AND code, ensure not expired, and allow grace window for superseded codes
         otp_record = login_otp_collection.find_one({
             'user_id': user_id,
             'otp_code': provided_code,
             'verified': False,
+            'invalid': {'$ne': True},
             'expires_at': {'$gte': now},
             '$or': [
-                {'invalid': {'$ne': True}, 'superseded': {'$ne': True}},
+                {'superseded': {'$ne': True}},
                 {'grace_until': {'$gte': now}}
             ]
         }, sort=[('created_at', -1)])
 
         if otp_record:
-            print(f"[OTP Verify] Matching OTP found (id={otp_record['_id']}). Marking as verified.")
+            if otp_record.get('attempts', 0) >= OTP_MAX_ATTEMPTS:
+                login_otp_collection.update_one(
+                    {'_id': otp_record['_id']},
+                    {'$set': {'invalid': True}}
+                )
+                return False, "Too many failed OTP attempts. Please request a new code."
             login_otp_collection.update_one(
                 {'_id': otp_record['_id']},
                 {'$set': {'verified': True}}
             )
             return True, "OTP verified"
 
-        # No direct match - check latest pending OTP for clearer error
-        latest = login_otp_collection.find_one({
-            'user_id': user_id,
-            'verified': False,
-            'invalid': {'$ne': True}
-        }, sort=[('created_at', -1)])
-
         if not latest:
-            print(f"[OTP Verify] No valid OTP found for user_id={user_id}")
             return False, "No OTP found"
 
-        print(f"[OTP Verify] Latest OTP exists but did not match code. code_in_db={latest.get('otp_code')}, expires_at={latest.get('expires_at')}, now={now}")
-
         if now > latest['expires_at']:
-            print("[OTP Verify] Latest OTP is expired; marking invalid")
             login_otp_collection.update_one(
                 {'_id': latest['_id']},
                 {'$set': {'invalid': True}}
             )
             return False, "OTP expired"
 
-        # Increment attempts on the latest OTP to aid monitoring
+        new_attempts = int(latest.get('attempts', 0)) + 1
+        update_doc = {'$inc': {'attempts': 1}}
+        if new_attempts >= OTP_MAX_ATTEMPTS:
+            update_doc['$set'] = {'invalid': True}
         login_otp_collection.update_one(
             {'_id': latest['_id']},
-            {'$inc': {'attempts': 1}}
+            update_doc
         )
+        if new_attempts >= OTP_MAX_ATTEMPTS:
+            return False, "Too many failed OTP attempts. Please request a new code."
         return False, "Invalid OTP"
     except Exception as e:
-        print(f"OTP verification error: {e}")
-        return False, str(e)
+        print(f"OTP verification error: {type(e).__name__}")
+        return False, "OTP verification failed"
 
 def init_db():
     try:
@@ -294,10 +337,11 @@ def init_db():
                 )
                 print(f"✓ Marked admin '{admin.get('username')}' as unauthorized")
         else:
-            # No admin exists, create default one
+            # Bootstrap initial admin only if explicitly configured via DEFAULT_ADMIN_PASSWORD
+            default_admin_password = os.environ.get('DEFAULT_ADMIN_PASSWORD')
             admin = users_collection.find_one({'username': 'admin'})
-            if not admin:
-                hashed = bcrypt.hashpw('admin123'.encode('utf-8'), bcrypt.gensalt())
+            if not admin and default_admin_password:
+                hashed = bcrypt.hashpw(default_admin_password.encode('utf-8'), bcrypt.gensalt())
                 users_collection.insert_one({
                     'username': 'admin',
                     'password': hashed,
@@ -306,7 +350,7 @@ def init_db():
                     'is_authorized_admin': True,
                     'created_at': datetime.utcnow()
                 })
-                print("✓ Admin user created (username: admin, password: admin123)")
+                print("✓ Initial admin user created from DEFAULT_ADMIN_PASSWORD")
         
         # Sample voters
         for i in range(1, 4):
@@ -370,40 +414,38 @@ def health():
     return jsonify({'status': 'ok', 'database': 'MongoDB'}), 200
 
 @app.route('/api/clear-otps', methods=['DELETE'])
+@jwt_required()
 def clear_otps():
+    claims = get_jwt()
+    if claims.get('role') != 'admin':
+        return error_response("Admin access required", "forbidden", 403)
+    if not mongodb_available or login_otp_collection is None:
+        return error_response("Database unavailable", "database_unavailable", 503)
     try:
         result = login_otp_collection.delete_many({'verified': False})
-        print(f"[Clear OTP] Deleted {result.deleted_count} unverified OTPs")
         return jsonify({"message": f"Cleared {result.deleted_count} OTPs"}), 200
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        print(f"[Clear OTP] Error: {type(e).__name__}")
+        return error_response("Failed to clear OTPs", "internal_error", 500)
 
-@app.route('/api/register/voter', methods=['POST', 'OPTIONS'])
+@app.route('/api/register/voter', methods=['POST'])
+@limiter.limit("10 per minute")
 def register_voter():
-    if request.method == 'OPTIONS':
-        return '', 200
-    
     if not mongodb_available or users_collection is None:
-        return jsonify({"error": "Database unavailable"}), 503
+        return error_response("Database unavailable", "database_unavailable", 503)
     
     try:
-        data = request.json
-        username = data.get('username', '').strip() if data.get('username') else ''
-        password = data.get('password', '').strip() if data.get('password') else ''
-        email = data.get('email', '').strip() if data.get('email') else ''
-        voter_id = data.get('voter_id', '').strip() if data.get('voter_id') else ''
-        
-        if not all([username, password, voter_id, email]):
-            missing = []
-            if not username: missing.append('username')
-            if not password: missing.append('password')
-            if not voter_id: missing.append('voter_id')
-            if not email: missing.append('email')
-            print(f"Registration error: Missing fields: {missing}")
-            return jsonify({"error": f"Missing required fields: {', '.join(missing)}"}), 400
+        data, err = parse_json_body(request, ('username', 'password', 'voter_id', 'email'))
+        if err:
+            return err
+        assert data is not None
+        username = str(data['username']).strip()
+        password = str(data['password']).strip()
+        email = str(data['email']).strip()
+        voter_id = str(data['voter_id']).strip()
         
         if users_collection.find_one({'username': username}):
-            return jsonify({"error": "Username already exists"}), 400
+            return error_response("Username already exists", "username_exists", 400)
         
         hashed = bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt())
         mfa_secret = pyotp.random_base32()
@@ -427,18 +469,19 @@ def register_voter():
         if not photo_data_url:
             # Delete the user document if photo is missing
             users_collection.delete_one({'_id': result.inserted_id})
-            return jsonify({"error": "Registration photo is required for identity verification"}), 400
+            return error_response("Registration photo is required for identity verification", "missing_photo", 400)
         
         try:
-            import base64, io
+            import base64
+            import io
             from PIL import Image
-            # Ensure uploads directory exists
-            uploads_dir = os.path.join(os.getcwd(), 'backend', 'uploads', 'user_photos')
+            # Ensure uploads directory exists inside backend/
+            uploads_dir = os.path.join(BASE_DIR, 'uploads', 'user_photos')
             os.makedirs(uploads_dir, exist_ok=True)
 
             # Handle both data URL format and raw base64
             if ',' in photo_data_url and photo_data_url.startswith('data:'):
-                header, b64 = photo_data_url.split(',', 1)
+                _header, b64 = photo_data_url.split(',', 1)
             else:
                 b64 = photo_data_url
             
@@ -461,19 +504,15 @@ def register_voter():
             # Save as user_id.jpg with high quality
             photo_path = os.path.join(uploads_dir, f"{str(result.inserted_id)}.jpg")
             img.save(photo_path, format='JPEG', quality=95, optimize=True)
-            
-            print(f"[DEBUG] Registration photo saved: {photo_path}")
 
             # Update user with photo path
             users_collection.update_one({'_id': result.inserted_id}, {'$set': {'photo_path': photo_path}})
             
         except Exception as e:
-            print(f"[ERROR] Registration photo save failed: {e}")
-            import traceback
-            traceback.print_exc()
+            print(f"[ERROR] Registration photo save failed: {type(e).__name__}")
             # Delete the user document if photo save fails
             users_collection.delete_one({'_id': result.inserted_id})
-            return jsonify({"error": f"Failed to save registration photo: {str(e)}"}), 500
+            return error_response("Failed to save registration photo", "invalid_photo", 400)
         
         # Send OTP on registration
         otp_code, success = create_login_otp(str(result.inserted_id), 'email', email)
@@ -482,33 +521,26 @@ def register_voter():
         
         return jsonify({"message": "User registered successfully", "mfa_type": "email"}), 201
     except Exception as e:
-        print(f"Registration error: {e}")
-        return jsonify({"error": "Registration failed"}), 500
+        print(f"Registration error: {type(e).__name__}")
+        return error_response("Registration failed", "registration_failed", 500)
 
-@app.route('/api/register/candidate', methods=['POST', 'OPTIONS'])
+@app.route('/api/register/candidate', methods=['POST'])
+@limiter.limit("10 per minute")
 def register_candidate():
-    if request.method == 'OPTIONS':
-        return '', 200
-    
     if not mongodb_available or users_collection is None:
-        return jsonify({"error": "Database unavailable"}), 503
+        return error_response("Database unavailable", "database_unavailable", 503)
     
     try:
-        data = request.json
-        username = data.get('username', '').strip() if data.get('username') else ''
-        password = data.get('password', '').strip() if data.get('password') else ''
-        email = data.get('email', '').strip() if data.get('email') else ''
-        
-        if not all([username, password, email]):
-            missing = []
-            if not username: missing.append('username')
-            if not password: missing.append('password')
-            if not email: missing.append('email')
-            print(f"Candidate registration error: Missing fields: {missing}")
-            return jsonify({"error": f"Missing required fields: {', '.join(missing)}"}), 400
+        data, err = parse_json_body(request, ('username', 'password', 'email'))
+        if err:
+            return err
+        assert data is not None
+        username = str(data['username']).strip()
+        password = str(data['password']).strip()
+        email = str(data['email']).strip()
         
         if users_collection.find_one({'username': username}):
-            return jsonify({"error": "Username already exists"}), 400
+            return error_response("Username already exists", "username_exists", 400)
         
         hashed = bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt())
         mfa_secret = pyotp.random_base32()
@@ -532,41 +564,34 @@ def register_candidate():
         
         return jsonify({"message": "Candidate registered successfully", "mfa_type": "email"}), 201
     except Exception as e:
-        print(f"Candidate registration error: {e}")
-        return jsonify({"error": "Registration failed"}), 500
+        print(f"Candidate registration error: {type(e).__name__}")
+        return error_response("Registration failed", "registration_failed", 500)
 
-@app.route('/api/register/admin', methods=['POST', 'OPTIONS'])
+@app.route('/api/register/admin', methods=['POST'])
+@limiter.limit("5 per minute")
 def register_admin():
-    if request.method == 'OPTIONS':
-        return '', 200
-    
     if not mongodb_available or users_collection is None:
-        return jsonify({"error": "Database unavailable"}), 503
+        return error_response("Database unavailable", "database_unavailable", 503)
     
     try:
-        data = request.json
-        username = data.get('username', '').strip() if data.get('username') else ''
-        email = data.get('email', '').strip() if data.get('email') else ''
-        password = data.get('password', '').strip() if data.get('password') else ''
-        
-        if not all([username, email, password]):
-            missing = []
-            if not username: missing.append('username')
-            if not email: missing.append('email')
-            if not password: missing.append('password')
-            print(f"Admin registration error: Missing fields: {missing}")
-            return jsonify({"error": f"Missing required fields: {', '.join(missing)}"}), 400
+        data, err = parse_json_body(request, ('username', 'email', 'password'))
+        if err:
+            return err
+        assert data is not None
+        username = str(data['username']).strip()
+        email = str(data['email']).strip()
+        password = str(data['password']).strip()
         
         # Check if username or email already exists
         if users_collection.find_one({'username': username}):
-            return jsonify({"error": "Username already exists"}), 400
+            return error_response("Username already exists", "username_exists", 400)
         if users_collection.find_one({'email': email}):
-            return jsonify({"error": "Email already exists"}), 400
+            return error_response("Email already exists", "email_exists", 400)
         
         # Check if an authorized admin already exists
         existing_authorized_admin = users_collection.find_one({'role': 'admin', 'is_authorized_admin': True})
         if existing_authorized_admin:
-            return jsonify({"error": "An authorized admin already exists. Only one admin is allowed."}), 403
+            return error_response("An authorized admin already exists. Only one admin is allowed.", "admin_exists", 403)
         
         hashed = bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt())
         
@@ -580,62 +605,39 @@ def register_admin():
             'created_at': datetime.utcnow()
         }
         
-        result = users_collection.insert_one(user_doc)
-        print(f"✓ Admin registered: {username} ({email})")
+        users_collection.insert_one(user_doc)
+        print("✓ Admin registered")
         
         return jsonify({"message": "Admin registered successfully"}), 201
     except Exception as e:
-        print(f"Admin registration error: {e}")
-        return jsonify({"error": "Registration failed"}), 500
+        print(f"Admin registration error: {type(e).__name__}")
+        return error_response("Registration failed", "registration_failed", 500)
 
 @app.route('/api/login', methods=['POST'])
+@limiter.limit("10 per minute")
 def login():
     try:
-        data = request.json
-        username = data.get('username')
-        password = data.get('password')
+        data, err = parse_json_body(request, ('username', 'password'))
+        if err:
+            return err
+        assert data is not None
+        username = str(data['username']).strip()
+        password = str(data['password'])
         
-        print(f"\n{'='*60}")
-        print(f"[LOGIN ATTEMPT] Username: {username}")
-        print(f"[LOGIN ATTEMPT] Timestamp: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-        print(f"[LOGIN ATTEMPT] IP: {request.remote_addr}")
-        print(f"{'='*60}\n")
-        
-        if not username or not password:
-            print(f"[LOGIN FAILED] Missing credentials for: {username}")
-            return jsonify({"error": "Missing credentials"}), 400
-        
-        # If MongoDB is unavailable, allow test credentials for demo
         if not mongodb_available or users_collection is None:
-            print("[Login] MongoDB unavailable - using fallback test credentials")
-            if username == 'admin' and password == 'admin@123':
-                print(f"[LOGIN SUCCESS] Test admin login: {username}")
-                token = create_access_token(identity=username, additional_claims={'role': 'admin'})
-                return jsonify({"access_token": token, "role": "admin"}), 200
-            elif username == 'voter' and password == 'voter123':
-                print(f"[LOGIN SUCCESS] Test voter login: {username}")
-                token = create_access_token(identity=username, additional_claims={'role': 'voter'})
-                return jsonify({"access_token": token, "role": "voter"}), 200
-            else:
-                print(f"[LOGIN FAILED] Invalid test credentials for: {username}")
-                return jsonify({"error": "Invalid credentials"}), 401
+            return error_response("Database unavailable", "database_unavailable", 503)
         
         user = users_collection.find_one({'username': username})
         
         if not user or not bcrypt.checkpw(password.encode('utf-8'), user['password']):
-            print(f"[LOGIN FAILED] Invalid credentials for: {username}")
-            return jsonify({"error": "Invalid credentials"}), 401
-        
-        print(f"[LOGIN] User found: {username} | Role: {user.get('role', 'voter')}")
+            return error_response("Invalid credentials", "invalid_credentials", 401)
         
         # Check if user is admin and if they are authorized
         if user.get('role') == 'admin':
             if not user.get('is_authorized_admin', False):
-                print(f"[LOGIN FAILED] Unauthorized admin account: {username}")
-                return jsonify({"error": "Unauthorized admin account. Access denied."}), 403
+                return error_response("Unauthorized admin account. Access denied.", "unauthorized_admin", 403)
         
         if user.get('mfa_type') and user.get('mfa_type') != 'none':
-            print(f"[LOGIN] MFA required for: {username}")
             otp_code, success = create_login_otp(str(user['_id']), 'email', user.get('email'))
             if success:
                 send_email_otp(user.get('email'), otp_code)
@@ -647,72 +649,87 @@ def login():
                 "message": "OTP sent to your email"
             }), 200
         
-        print(f"[LOGIN SUCCESS] {username} | Role: {user.get('role', 'voter')}")
-        token = create_access_token(identity=username, additional_claims={'role': user['role']})
+        token = create_access_token(
+            identity=username,
+            additional_claims={
+                'role': user['role'],
+                'verified': bool(user.get('identity_verified', False)),
+            },
+        )
         return jsonify({"access_token": token, "role": user['role']}), 200
     except Exception as e:
-        print(f"Login error: {e}")
-        return jsonify({"error": "Login failed"}), 500
+        print(f"Login error: {type(e).__name__}")
+        return error_response("Login failed", "login_failed", 500)
 
 @app.route('/api/resend-otp', methods=['POST'])
+@limiter.limit("5 per minute")
 def resend_otp():
     try:
         if not mongodb_available or users_collection is None:
-            return jsonify({"error": "Database unavailable"}), 503
+            return error_response("Database unavailable", "database_unavailable", 503)
         
-        data = request.json
-        user_id = data.get('user_id')
-        if not user_id:
-            return jsonify({"error": "Missing user_id"}), 400
+        data, err = parse_json_body(request, ('user_id',))
+        if err:
+            return err
+        assert data is not None
+        user_oid = validate_object_id(data.get('user_id'))
+        if user_oid is None:
+            return error_response("Invalid user_id", "invalid_user_id", 400)
 
-        user = users_collection.find_one({'_id': ObjectId(user_id)})
+        user = users_collection.find_one({'_id': user_oid})
         if not user:
-            return jsonify({"error": "User not found"}), 404
+            return error_response("User not found", "user_not_found", 404)
 
         if not user.get('email'):
-            return jsonify({"error": "User has no email configured"}), 400
+            return error_response("User has no email configured", "missing_email", 400)
 
         otp_code, success = create_login_otp(str(user['_id']), 'email', user.get('email'))
         if not success:
-            return jsonify({"error": "Could not generate OTP"}), 500
+            return error_response("Could not generate OTP", "otp_generation_failed", 500)
 
         send_email_otp(user.get('email'), otp_code)
         return jsonify({"message": "A new OTP has been sent to your email"}), 200
     except Exception as e:
-        print(f"Resend OTP error: {e}")
-        return jsonify({"error": "Resend failed"}), 500
+        print(f"Resend OTP error: {type(e).__name__}")
+        return error_response("Resend failed", "resend_failed", 500)
 
 @app.route('/api/verify-otp', methods=['POST'])
+@limiter.limit("10 per minute")
 def verify_otp():
     try:
         if not mongodb_available or users_collection is None:
-            return jsonify({"error": "Database unavailable"}), 503
+            return error_response("Database unavailable", "database_unavailable", 503)
         
-        data = request.json
-        user_id = data.get('user_id')
-        otp_code = data.get('otp')
-        
-        print(f"[Verify-OTP] Received request: user_id={user_id}, otp={otp_code} (type: {type(otp_code)})")
-        
-        if not user_id or not otp_code:
-            return jsonify({"error": "Missing user_id or OTP"}), 400
+        data, err = parse_json_body(request, ('user_id', 'otp'))
+        if err:
+            return err
+        assert data is not None
+        user_oid = validate_object_id(data.get('user_id'))
+        if user_oid is None:
+            return error_response("Invalid user_id", "invalid_user_id", 400)
+        user_id = str(user_oid)
+        otp_code = str(data['otp']).strip()
         
         success, message = verify_login_otp(user_id, otp_code)
         
         if not success:
-            print(f"[Verify-OTP] Verification failed: {message}")
-            return jsonify({"error": message}), 401
+            return error_response(message, "invalid_otp", 401)
         
-        user = users_collection.find_one({'_id': ObjectId(user_id)})
+        user = users_collection.find_one({'_id': user_oid})
         if not user:
-            return jsonify({"error": "User not found"}), 404
+            return error_response("User not found", "user_not_found", 404)
         
-        token = create_access_token(identity=user['username'], additional_claims={'role': user['role']})
-        print(f"[Verify-OTP] Success! Returning token for user: {user['username']}")
+        token = create_access_token(
+            identity=user['username'],
+            additional_claims={
+                'role': user['role'],
+                'verified': bool(user.get('identity_verified', False)),
+            },
+        )
         return jsonify({"access_token": token, "role": user['role']}), 200
     except Exception as e:
-        print(f"OTP verification error: {e}")
-        return jsonify({"error": "Verification failed"}), 500
+        print(f"OTP verification error: {type(e).__name__}")
+        return error_response("Verification failed", "verification_failed", 500)
 
 def prepare_image_for_dlib(img_array):
     """
@@ -805,19 +822,16 @@ def load_image_for_face_recognition(image_source, is_file_path=False):
         raise ValueError(f"Failed to load image: {str(e)}")
 
 
-@app.route('/api/verify-identity', methods=['POST', 'OPTIONS'])
+@app.route('/api/verify-identity', methods=['POST'])
 @jwt_required()
 def verify_identity():
-    if request.method == 'OPTIONS':
-        return '', 200
-    
     try:
-        data = request.json
-        live_photo = data.get('live_photo')
+        data, err = parse_json_body(request, ('live_photo',))
+        if err:
+            return err
+        assert data is not None
+        live_photo = data['live_photo']
         camera_source = data.get('camera_source', 'webcam')
-        
-        if not live_photo:
-            return jsonify({"error": "Live photo is required"}), 400
 
         try:
             import numpy as np
@@ -1223,7 +1237,7 @@ def verify_identity():
 
             # Optionally log success
             try:
-                logs_dir = os.path.join(os.getcwd(), 'backend', 'logs')
+                logs_dir = os.path.join(BASE_DIR, 'logs')
                 os.makedirs(logs_dir, exist_ok=True)
                 log_path = os.path.join(logs_dir, f"security_{datetime.utcnow().date()}.log")
                 with open(log_path, 'a', encoding='utf-8') as f:
@@ -1299,24 +1313,22 @@ def get_election_data():
 def cast_vote():
     try:
         if not mongodb_available or votes_collection is None or users_collection is None:
-            return jsonify({"error": "Database unavailable"}), 503
+            return error_response("Database unavailable", "database_unavailable", 503)
         
-        data = request.json
+        data, err = parse_json_body(request)
+        if err:
+            return err
+        assert data is not None
         user_id = get_jwt_identity()
         
         # Extract candidate from nested vote object or top level
-        vote_data = data.get('vote', {})
+        vote_data = data.get('vote') if isinstance(data.get('vote'), dict) else {}
         candidate = vote_data.get('candidate_id') or data.get('candidate') or data.get('candidate_id')
         precinct = data.get('precinct')
         
-        print(f"\n{'='*60}")
-        print(f"[Cast Vote] user_id={user_id}, candidate={candidate}, precinct={precinct}")
-        print(f"[Cast Vote] Full request data: {data}")
-        print(f"{'='*60}")
-        
-        if not candidate:
-            print(f"[Cast Vote] ERROR: Missing candidate")
-            return jsonify({"error": "Missing candidate"}), 400
+        if not candidate or not isinstance(candidate, str) or not candidate.strip():
+            return error_response("Missing candidate", "missing_candidate", 400)
+        candidate = candidate.strip()
         
         # Get user information
         user = users_collection.find_one({'username': user_id})
@@ -1436,12 +1448,7 @@ def cast_vote():
         }
         
         result = votes_collection.insert_one(vote_record)
-        
-        print(f"[Cast Vote] SUCCESS: Vote saved")
-        print(f"[Cast Vote] Record: {vote_record}")
-        print(f"[Cast Vote] Inserted ID: {result.inserted_id}, transaction_id: {transaction_id}")
-        print(f"[Cast Vote] Total votes in DB now: {votes_collection.count_documents({})}")
-        print(f"{'='*60}\n")
+        print(f"[Cast Vote] SUCCESS: Vote saved (id={result.inserted_id})")
         
         response_data = {
             "message": "Vote cast successfully",
@@ -1482,29 +1489,42 @@ def cast_vote():
 
         return jsonify(response_data), 200
     except Exception as e:
-        print(f"[Cast Vote] ERROR: {e}")
-        import traceback
-        traceback.print_exc()
-        return jsonify({"error": f"Vote failed: {str(e)}"}), 500
+        print(f"[Cast Vote] ERROR: {type(e).__name__}")
+        return error_response("Failed to cast vote", "vote_failed", 500)
 
 @app.route('/api/votes', methods=['GET'])
 @jwt_required()
 def get_votes():
+    claims = get_jwt()
+    if claims.get('role') != 'admin':
+        return error_response("Admin access required", "forbidden", 403)
+    if not mongodb_available or votes_collection is None:
+        return error_response("Database unavailable", "database_unavailable", 503)
     try:
-        votes = list(votes_collection.find({}, {'_id': 0}))
+        # Exclude _id and user_id to preserve ballot secrecy
+        votes = list(votes_collection.find({}, {'_id': 0, 'user_id': 0}))
         return jsonify(votes), 200
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        print(f"[Get Votes] ERROR: {type(e).__name__}")
+        return error_response("Failed to fetch votes", "internal_error", 500)
 
 @app.route('/api/votes/verify/<transaction_id>', methods=['GET'])
 def verify_vote(transaction_id):
+    if not mongodb_available or votes_collection is None:
+        return error_response("Database unavailable", "database_unavailable", 503)
     try:
-        vote = votes_collection.find_one({'transaction_id': transaction_id}, {'_id': 0})
+        vote = votes_collection.find_one(
+            {'transaction_id': transaction_id},
+            {'_id': 0, 'transaction_id': 1, 'precinct': 1, 'timestamp': 1, 'verified': 1},
+        )
         if vote:
-            return jsonify({"verified": True, "vote": vote}), 200
-        return jsonify({"verified": False, "message": "Vote not found"}), 404
+            if isinstance(vote.get('timestamp'), datetime):
+                vote['timestamp'] = vote['timestamp'].isoformat()
+            return jsonify({"verified": True, "receipt": vote}), 200
+        return error_response("Vote not found", "vote_not_found", 404)
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        print(f"[Verify Vote] ERROR: {type(e).__name__}")
+        return error_response("Failed to verify vote", "internal_error", 500)
 
 @app.route('/api/statistics', methods=['GET'])
 @jwt_required()
@@ -1762,57 +1782,52 @@ def admin_fraud_dataset_summary():
         return jsonify({"error": str(e)}), 500
 
 
-@app.route('/api/admin/activity-logs', methods=['GET', 'OPTIONS'])
-@jwt_required(optional=True)
+@app.route('/api/admin/activity-logs', methods=['GET'])
+@jwt_required()
 def admin_activity_logs():
     """Stub endpoint for admin activity logs to satisfy dashboard requests."""
     try:
-        if request.method == 'OPTIONS':
-            return '', 204
-
         claims = get_jwt()
         if claims.get('role') != 'admin':
-            return jsonify({"error": "Admin access required"}), 403
+            return error_response("Admin access required", "forbidden", 403)
 
         # TODO: wire to real activity log storage. For now return empty list.
         return jsonify([]), 200
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        print(f"[Admin Activity Logs] ERROR: {type(e).__name__}")
+        return error_response("Failed to fetch activity logs", "internal_error", 500)
 
 
-@app.route('/api/admin/identity-verifications', methods=['GET', 'OPTIONS'])
-@jwt_required(optional=True)
+@app.route('/api/admin/identity-verifications', methods=['GET'])
+@jwt_required()
 def admin_identity_verifications():
     """Stub endpoint for identity verification logs."""
     try:
-        if request.method == 'OPTIONS':
-            return '', 204
-
         claims = get_jwt()
         if claims.get('role') != 'admin':
-            return jsonify({"error": "Admin access required"}), 403
+            return error_response("Admin access required", "forbidden", 403)
 
         # TODO: connect to real verification records. Return empty list placeholder.
         return jsonify([]), 200
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        print(f"[Admin Identity Verifications] ERROR: {type(e).__name__}")
+        return error_response("Failed to fetch identity verifications", "internal_error", 500)
 
-@app.route('/api/admin/security-logs', methods=['GET', 'OPTIONS'])
-@jwt_required(optional=True)
+
+@app.route('/api/admin/security-logs', methods=['GET'])
+@jwt_required()
 def admin_security_logs():
     """Stub endpoint for security logs."""
     try:
-        if request.method == 'OPTIONS':
-            return '', 204
-
         claims = get_jwt()
         if claims.get('role') != 'admin':
-            return jsonify({"error": "Admin access required"}), 403
+            return error_response("Admin access required", "forbidden", 403)
 
         # TODO: wire to real security log source. Placeholder empty list.
         return jsonify([]), 200
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        print(f"[Admin Security Logs] ERROR: {type(e).__name__}")
+        return error_response("Failed to fetch security logs", "internal_error", 500)
 
 @app.route('/api/admin/train-rf', methods=['POST'])
 @jwt_required()
