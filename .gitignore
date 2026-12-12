@@ -1,14 +1,41 @@
+# Virtual environments
 .venv
 .venv*/
 .venv311/
 venv/
-frontend/node_modules/*
-*.log
-.DS_Store
+backend/venv/
+
+# Environment & secrets
 .env
+.env.*
+!.env.example
+!backend/.env.example
+
+# Dependencies & build output
+node_modules/
+frontend/node_modules/
+frontend/build/
+
+# Python caches & tooling
 __pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Logs, crash dumps, databases, uploads, and model artifacts
+*.log
+mongodb_error.txt
+*.db
+*.sqlite
+*.sqlite3
+*.pkl
+backend/logs/
+backend/uploads/
+backend/backend/uploads/
+
+# OS & editor files
+.DS_Store
 .vscode/
-*pkl
-../__pycache__/
-backend/uploads/user_photos/*

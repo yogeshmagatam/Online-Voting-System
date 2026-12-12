@@ -6,9 +6,9 @@ services:
     ports:
       - "27017:27017"
     environment:
-      MONGO_INITDB_ROOT_USERNAME: admin
-      MONGO_INITDB_ROOT_PASSWORD: admin@123
-      MONGO_INITDB_DATABASE: major_project_db
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_INITDB_ROOT_USERNAME:-admin}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_INITDB_ROOT_PASSWORD:?Set MONGO_INITDB_ROOT_PASSWORD in environment}
+      MONGO_INITDB_DATABASE: ${MONGODB_DB_NAME:-major_project_db}
     volumes:
       - mongodb_data:/data/db
       - mongodb_config:/data/configdb
@@ -22,11 +22,11 @@ services:
     ports:
       - "8081:8081"
     environment:
-      ME_CONFIG_MONGODB_ADMINUSERNAME: admin
-      ME_CONFIG_MONGODB_ADMINPASSWORD: admin@123
-      ME_CONFIG_MONGODB_URL: mongodb://admin:admin%40123@mongodb:27017/
-      ME_CONFIG_BASICAUTH_USERNAME: admin
-      ME_CONFIG_BASICAUTH_PASSWORD: admin@123
+      ME_CONFIG_MONGODB_ADMINUSERNAME: ${MONGO_INITDB_ROOT_USERNAME:-admin}
+      ME_CONFIG_MONGODB_ADMINPASSWORD: ${MONGO_INITDB_ROOT_PASSWORD:?Set MONGO_INITDB_ROOT_PASSWORD in environment}
+      ME_CONFIG_MONGODB_URL: mongodb://${MONGO_INITDB_ROOT_USERNAME:-admin}:${MONGO_INITDB_ROOT_PASSWORD:?Set MONGO_INITDB_ROOT_PASSWORD in environment}@mongodb:27017/
+      ME_CONFIG_BASICAUTH_USERNAME: ${MONGO_EXPRESS_USERNAME:-admin}
+      ME_CONFIG_BASICAUTH_PASSWORD: ${MONGO_EXPRESS_PASSWORD:?Set MONGO_EXPRESS_PASSWORD in environment}
     depends_on:
       - mongodb
     networks:
@@ -47,7 +47,7 @@ services:
       - ./backend/.env
     environment:
       FLASK_ENV: production
-      MONGODB_URI: mongodb://admin:admin%40123@mongodb:27017/major_project_db?authSource=admin
+      MONGODB_URI: ${MONGODB_URI:?Set MONGODB_URI in environment}
       FLASK_APP: app_mongodb.py
     depends_on:
       - mongodb
