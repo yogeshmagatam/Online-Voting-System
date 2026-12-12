@@ -1,0 +1,7 @@
+# Development, testing, linting, and type-checking dependencies
+# Licenses: pytest (MIT), mongomock (ISC), ruff (MIT), mypy (MIT)
+pytest>=8.0.0
+mongomock>=4.1.0
+ruff>=0.6.0
+mypy>=1.10.0
+

@@ -1,0 +1,28 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+exclude = [
+    "venv",
+    ".venv",
+    "__pycache__",
+    "*.ipynb",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "B", "W"]
+ignore = [
+    "E501",  # Line length checked selectively; existing templates/messages can exceed 100 chars
+]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+warn_unused_ignores = true
+check_untyped_defs = true
+exclude = ["venv", "tests"]
+
