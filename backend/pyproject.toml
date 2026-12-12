@@ -17,6 +17,8 @@ exclude = [
 select = ["E", "F", "B", "W"]
 ignore = [
     "E501",  # Line length checked selectively; existing templates/messages can exceed 100 chars
+    "W291",  # Existing legacy files contain trailing whitespace
+    "W293",  # Existing multiline docstrings contain trailing indentation whitespace
 ]
 
 [tool.mypy]

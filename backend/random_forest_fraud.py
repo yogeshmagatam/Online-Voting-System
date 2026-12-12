@@ -6,21 +6,27 @@ Random Forest Fraud Detection Module
 
 from __future__ import annotations
 
-import os
+import hashlib
 import json
-import joblib
 import logging
+import os
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
-from datetime import datetime
+from typing import Dict, List, Optional
 
+import joblib
 import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import classification_report, roc_auc_score, average_precision_score
+from sklearn.metrics import average_precision_score, classification_report, roc_auc_score
 from sklearn.model_selection import train_test_split
 from sklearn.utils.class_weight import compute_class_weight
 
 logger = logging.getLogger(__name__)
+
+
+def stable_hash_int(value: object, mod: int = 10**8) -> int:
+    """Return a deterministic non-negative integer hash independent of PYTHONHASHSEED."""
+    digest = hashlib.sha256(str(value).encode('utf-8')).digest()
+    return int.from_bytes(digest[:8], 'big') % mod
 
 
 DEFAULT_FEATURES = [
@@ -50,21 +56,17 @@ def load_voting_fraud_dataset(csv_path: Optional[str] = None) -> List[Dict]:
     try:
         df = pd.read_csv(csv_path)
         
-        # Convert numeric features to appropriate types
-        numeric_columns = ['voter_id', 'age', 'ip_address', 'device_id', 'login_attempts', 
-                          'vote_duration_sec', 'location_match', 'previous_votes']
-        
         # Handle voter_id: extract numeric part if it's text like "V0001"
         if 'voter_id' in df.columns and df['voter_id'].dtype == object:
             df['voter_id'] = df['voter_id'].str.extract(r'(\d+)').astype(int)
         
-        # Handle ip_address: convert to hash or numeric representation
+        # Handle ip_address: convert to deterministic numeric representation
         if 'ip_address' in df.columns and df['ip_address'].dtype == object:
-            df['ip_address'] = df['ip_address'].apply(lambda x: hash(str(x)) % (10 ** 8))
+            df['ip_address'] = df['ip_address'].apply(lambda x: stable_hash_int(x))
         
-        # Handle device_id: convert to hash or numeric representation  
+        # Handle device_id: convert to deterministic numeric representation
         if 'device_id' in df.columns and df['device_id'].dtype == object:
-            df['device_id'] = df['device_id'].apply(lambda x: hash(str(x)) % (10 ** 8))
+            df['device_id'] = df['device_id'].apply(lambda x: stable_hash_int(x))
         
         # Ensure numeric columns are integers
         for col in ['age', 'login_attempts', 'vote_duration_sec', 'location_match', 'previous_votes']:
@@ -123,9 +125,9 @@ class RandomForestFraudModel:
             df['voter_id'] = df['voter_id'].astype(str).str.extract(r'(\d+)').fillna('0').astype(int)
         # Convert textual ip/device to stable numeric hashes
         if 'ip_address' in df.columns and df['ip_address'].dtype == object:
-            df['ip_address'] = df['ip_address'].astype(str).apply(lambda x: hash(x) % (10 ** 8))
+            df['ip_address'] = df['ip_address'].apply(lambda x: stable_hash_int(x))
         if 'device_id' in df.columns and df['device_id'].dtype == object:
-            df['device_id'] = df['device_id'].astype(str).apply(lambda x: hash(x) % (10 ** 8))
+            df['device_id'] = df['device_id'].apply(lambda x: stable_hash_int(x))
         # Cast remaining numeric features to int
         for col in ['age', 'login_attempts', 'vote_duration_sec', 'location_match', 'previous_votes']:
             if col in df.columns:
@@ -151,7 +153,7 @@ class RandomForestFraudModel:
         import numpy as np
         classes = np.array([0, 1])
         class_weights = compute_class_weight(class_weight='balanced', classes=classes, y=y_train)
-        class_weight_dict = {c: w for c, w in zip(classes, class_weights)}
+        class_weight_dict = {c: w for c, w in zip(classes, class_weights, strict=True)}
 
         rf = RandomForestClassifier(
             n_estimators=300,

@@ -27,7 +27,7 @@ from dotenv import load_dotenv
 from bson.objectid import ObjectId
 from fraud_detection import initialize_fraud_detector, get_fraud_detector
 from behavior_tracker import initialize_behavior_tracker, get_behavior_tracker
-from random_forest_fraud import initialize_rf_service, get_rf_service
+from random_forest_fraud import initialize_rf_service, get_rf_service, stable_hash_int
 from validation import error_response, parse_json_body, validate_object_id
 
 load_dotenv()
@@ -1297,6 +1297,34 @@ def verify_identity():
         else:
             return jsonify({"error": f"Verification error: {error_msg}"}), 500
 
+@app.route('/api/auth/me', methods=['GET'])
+@jwt_required()
+def get_current_user():
+    if not mongodb_available or users_collection is None:
+        return error_response("Database unavailable", "database_unavailable", 503)
+
+    user_id = get_jwt_identity()
+    user = users_collection.find_one({'username': user_id})
+    if not user:
+        user_oid = validate_object_id(user_id)
+        if user_oid is not None:
+            user = users_collection.find_one({'_id': user_oid})
+
+    if not user:
+        return error_response("User not found", "user_not_found", 404)
+
+    has_voted = False
+    if votes_collection is not None:
+        has_voted = votes_collection.find_one({'user_id': user_id}) is not None
+
+    return jsonify({
+        'username': user.get('username'),
+        'role': user.get('role', 'voter'),
+        'identity_verified': bool(user.get('identity_verified', False)),
+        'has_voted': has_voted,
+    }), 200
+
+
 @app.route('/api/election-data', methods=['GET'])
 @jwt_required()
 def get_election_data():
@@ -1378,12 +1406,17 @@ def cast_vote():
         }
         
         # Prepare vote attempt data
+        behavior_data = data.get('behavior_data') if isinstance(data.get('behavior_data'), dict) else {}
+        session_duration = data.get('session_duration')
+        if session_duration is None:
+            session_duration = behavior_data.get('timeSpent', 0)
+
         vote_attempt_data = {
             'timestamp': datetime.utcnow(),
             'ip_address': request.remote_addr,
             'user_agent': request.headers.get('User-Agent', ''),
             'is_mobile': 'mobile' in request.headers.get('User-Agent', '').lower(),
-            'session_duration': data.get('session_duration', 0),
+            'session_duration': session_duration,
             'page_views': data.get('page_views', 0),
             'time_on_page': data.get('time_on_page', 0),
             'login_attempts': data.get('login_attempts', 1),
@@ -1461,10 +1494,10 @@ def cast_vote():
         
         # Append this vote to local CSV dataset for model training
         try:
-            dataset_path = os.path.join(os.path.dirname(__file__), 'voting_fraud_dataset.csv')
-            # Derive feature values consistent with dataset columns
-            voter_code = f"V{str(hash(user_id) % 10000).zfill(4)}"
-            device_code = f"DV{str(hash(request.headers.get('User-Agent', '')) % 10000)}"
+            dataset_path = os.path.join(BASE_DIR, 'voting_fraud_dataset.csv')
+            # Derive feature values consistent with dataset columns using deterministic hashes
+            voter_code = f"V{str(stable_hash_int(user_id, 10000)).zfill(4)}"
+            device_code = f"DV{str(stable_hash_int(request.headers.get('User-Agent', ''), 10000))}"
             ip_addr = request.remote_addr or '0.0.0.0'
             login_attempts = vote_attempt_data.get('login_attempts', 1)
             vote_duration = vote_attempt_data.get('session_duration', 0)

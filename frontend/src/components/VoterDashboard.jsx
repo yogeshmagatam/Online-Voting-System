@@ -15,12 +15,22 @@ function VoterDashboard({ token, onLogout, onNavigateToMission, onNavigateToSecu
 
   const fetchUserData = useCallback(async () => {
     try {
-      // Decode JWT to get user info (basic decoding without verification)
-      const tokenParts = token.split('.');
-      if (tokenParts.length === 3) {
-        const payload = JSON.parse(atob(tokenParts[1]));
-        // Check if user is already verified
-        setVerified(payload.verified || false);
+      const response = await fetch(`${API_URL}/api/auth/me`, {
+        headers: {
+          'Authorization': `Bearer ${token}`
+        }
+      });
+
+      if (response.ok) {
+        const data = await response.json();
+        setVerified(Boolean(data.identity_verified));
+        setHasVoted(Boolean(data.has_voted));
+      } else {
+        const tokenParts = token.split('.');
+        if (tokenParts.length === 3) {
+          const payload = JSON.parse(atob(tokenParts[1]));
+          setVerified(Boolean(payload.verified));
+        }
       }
     } catch (err) {
       console.error('Error fetching user data:', err);

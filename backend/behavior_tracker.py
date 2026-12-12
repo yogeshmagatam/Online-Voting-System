@@ -18,7 +18,7 @@ class BehaviorTracker:
             self.fraud_assessments = None
 
     def get_recent_votes(self, user_id: str, hours: int = 1) -> int:
-        if not self.enabled:
+        if not self.enabled or self.votes is None:
             return 0
         since = datetime.datetime.utcnow() - datetime.timedelta(hours=hours)
         return self.votes.count_documents({
@@ -27,7 +27,7 @@ class BehaviorTracker:
         })
 
     def get_voter_history(self, user_id: str, days: int = 30) -> List[Dict]:
-        if not self.enabled:
+        if not self.enabled or self.votes is None:
             return []
         since = datetime.datetime.utcnow() - datetime.timedelta(days=days)
         cursor = self.votes.find({
@@ -37,7 +37,7 @@ class BehaviorTracker:
         return list(cursor)
 
     def track_vote_attempt(self, user_id: str, session_id: str, vote_attempt_data: Dict, request_data: Dict) -> None:
-        if not self.enabled:
+        if not self.enabled or self.vote_attempts is None:
             return
         doc = {
             'user_id': user_id,
@@ -49,7 +49,7 @@ class BehaviorTracker:
         self.vote_attempts.insert_one(doc)
 
     def store_fraud_assessment(self, assessment: Dict) -> None:
-        if not self.enabled:
+        if not self.enabled or self.fraud_assessments is None:
             return
         # Add a created_at for sorting
         assessment = dict(assessment)
@@ -57,29 +57,34 @@ class BehaviorTracker:
         self.fraud_assessments.insert_one(assessment)
 
     def export_training_data(self, labeled_only: bool = False) -> List[Dict]:
-        if not self.enabled:
+        if not self.enabled or self.vote_attempts is None or self.fraud_assessments is None:
             return []
         # Join vote_attempts with fraud_assessments by voter_id and timestamp proximity
         attempts = list(self.vote_attempts.find().sort('timestamp', 1))
-        assessments = list(self.fraud_assessments.find().sort('timestamp', 1))
+        assessments = list(self.fraud_assessments.find().sort('created_at', 1))
         data: List[Dict] = []
         for a in attempts:
             label = None
             match = next((fa for fa in assessments if fa.get('voter_id') == a.get('user_id')), None)
             if match:
-                label = match.get('risk_level')
+                risk = match.get('risk_level')
+                label = 1 if risk == 'high' else (0 if risk in ('low', 'medium') else None)
             if labeled_only and label is None:
                 continue
-            data.append({
+            item: Dict = {
                 'user_id': a.get('user_id'),
                 'session_id': a.get('session_id'),
                 'timestamp': a.get('timestamp'),
                 'features': a.get('vote_attempt', {}),
-                'label': label
-            })
+            }
+            if label is not None:
+                item['fraud_label'] = label
+            data.append(item)
         return data
 
     def get_fraud_assessments(self, risk_level: Optional[str] = None, limit: int = 100) -> List[Dict]:
+        if not self.enabled or self.fraud_assessments is None:
+            return []
         query = {}
         if risk_level:
             query['risk_level'] = risk_level
